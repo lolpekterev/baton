@@ -34,7 +34,7 @@ class TeamTest(unittest.TestCase):
         self.assertEqual(tasks[0]["agent"], "codex")
 
 
-class FolderTest(unittest.TestCase):
+class TempProjects(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -43,6 +43,8 @@ class FolderTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+
+class FolderTest(TempProjects):
     def test_plain_folder_is_copied_without_secrets(self):
         source = self.root / "site"
         source.mkdir()
@@ -65,6 +67,85 @@ class FolderTest(unittest.TestCase):
     def test_refuses_home_directory(self):
         with self.assertRaises(RuntimeError):
             app.prepare_folder(str(Path.home()))
+
+
+class ApplyTest(TempProjects):
+    def make(self, use_git=False):
+        source = self.root / "site"
+        source.mkdir()
+        (source / "a.txt").write_text("old")
+        (source / "gone.txt").write_text("bye")
+        if use_git:
+            app.git(source, "init", "-q")
+            app.commit(source, "first")
+        copy = app.prepare_folder(str(source))
+        (copy / "a.txt").write_text("new")
+        (copy / "gone.txt").unlink()
+        (copy / "sub").mkdir()
+        (copy / "sub" / "b.txt").write_text("added")
+        app.commit(copy, "work")
+        return source, copy
+
+    def test_apply_and_undo(self):
+        for use_git in (False, True):
+            with self.subTest(git=use_git):
+                source, copy = self.make(use_git)
+                self.assertEqual({f["path"]: f["status"] for f in app.changed_files(copy)},
+                                 {"a.txt": "changed", "gone.txt": "deleted", "sub/b.txt": "new"})
+                self.assertEqual(app.apply_result(str(copy)), 3)
+                self.assertEqual((source / "a.txt").read_text(), "new")
+                self.assertFalse((source / "gone.txt").exists())
+                self.assertEqual((source / "sub/b.txt").read_text(), "added")
+                self.assertEqual(app.changed_files(copy), [])
+                app.undo_result(str(copy))
+                self.assertEqual((source / "a.txt").read_text(), "old")
+                self.assertEqual((source / "gone.txt").read_text(), "bye")
+                self.assertFalse((source / "sub/b.txt").exists())
+                self.assertEqual(len(app.changed_files(copy)), 3)
+                app.shutil.rmtree(source)
+
+    def test_newer_user_edits_block_apply(self):
+        source, copy = self.make()
+        (source / "a.txt").write_text("mine")
+        with self.assertRaisesRegex(RuntimeError, "a.txt"):
+            app.apply_result(str(copy))
+        self.assertEqual((source / "a.txt").read_text(), "mine")
+        self.assertTrue((source / "gone.txt").exists())
+        self.assertFalse((source / "sub").exists())
+
+    def test_edits_after_apply_block_undo(self):
+        source, copy = self.make()
+        app.apply_result(str(copy))
+        (source / "a.txt").write_text("mine")
+        with self.assertRaises(RuntimeError):
+            app.undo_result(str(copy))
+        self.assertEqual((source / "a.txt").read_text(), "mine")
+        self.assertFalse((source / "gone.txt").exists())
+
+    def test_links_leading_outside_are_refused(self):
+        source, copy = self.make()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (source / "sub").symlink_to(outside)
+        with self.assertRaises(RuntimeError):
+            app.apply_result(str(copy))
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual((source / "a.txt").read_text(), "old")
+
+    def test_failed_write_rolls_back(self):
+        source, copy = self.make()
+        real, calls = app.put, []
+
+        def broken(target, content, executable=None):
+            calls.append(target)
+            if len(calls) == 2:
+                raise OSError("disk full")
+            real(target, content, executable)
+
+        with mock.patch.object(app, "put", broken), self.assertRaisesRegex(RuntimeError, "disk full"):
+            app.apply_result(str(copy))
+        self.assertEqual((source / "a.txt").read_text(), "old")
+        self.assertEqual((source / "gone.txt").read_text(), "bye")
 
 
 FAKE_CLAUDE = """#!{python}
@@ -115,6 +196,7 @@ class RunTest(unittest.TestCase):
                 self.assertEqual(app.state["status"], "Done", app.state["report"])
                 self.assertEqual(app.state["report"], "all good")
                 self.assertEqual((root / "projects" / "demo" / "out.txt").read_text(), "done")
+                self.assertEqual(app.read_json("history.json", [])[0]["goal"], "make a file")
 
 
 class HttpTest(unittest.TestCase):
@@ -141,7 +223,9 @@ class HttpTest(unittest.TestCase):
         self.assertEqual((page.status, page.getheader("X-Frame-Options")), (200, "DENY"))
         self.assertEqual(self.request("GET", "/state").status, 404)
         self.assertEqual(self.request("GET", "/state", {"X-Token": app.TOKEN}).status, 200)
-        self.assertEqual(self.request("POST", "/stop").status, 403)
+        for path in ("/stop", "/apply", "/undo", "/install", "/quit"):
+            self.assertEqual(self.request("POST", path).status, 403)
+        self.assertEqual(self.request("GET", "/history").status, 404)
         self.assertEqual(self.request("GET", "/", {"Host": "evil.example"}).status, 403)
 
 

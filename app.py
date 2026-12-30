@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Baton: one agent plans and reviews, your CLI coding agents carry out the work."""
-import json, os, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, webbrowser
+import json, os, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -11,8 +11,31 @@ TOKEN = secrets.token_urlsafe(24)
 TIMEOUT = 20 * 60  # per agent run
 CODEX_AUTO = os.environ.get("BATON_CODEX_MODEL", "")  # empty = use the Codex config
 
+# an app started from Finder has a short PATH; these are the usual install locations
+os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".local/bin"),
+                                      str(Path.home() / ".opencode/bin"), "/opt/homebrew/bin", "/usr/local/bin"])
 
-CONFIG = HERE / "agents.json"
+
+def data_file(name):
+    """Baton's own files: team, history, links between copies and originals, backups."""
+    folder = PROJECTS / ".baton"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / name
+
+
+def read_json(name, default):
+    try:
+        return json.loads((PROJECTS / ".baton" / name).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(name, value):
+    path = data_file(name)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2))
+    os.replace(temp, path)
+
 
 def opt(flag, model):
     return [flag, model] if model else []
@@ -21,27 +44,32 @@ def opt(flag, model):
 # CLIs the agents run on. cmd(prompt, folder, model) may edit files, read() must not.
 # An empty model means "Auto".
 ENGINES = {
-    "claude": {"name": "Claude Code", "bin": "claude", "login": "claude auth login", "role": "Planning and review",
+    "claude": {"name": "Claude Code", "bin": "claude", "install": "curl -fsSL https://claude.ai/install.sh | bash",
+               "login": "claude auth login", "role": "Planning and review",
                "cmd": lambda p, d, m: ["claude", "-p", *opt("--model", m), "--permission-mode", "acceptEdits",
                                        "--strict-mcp-config", "--", p],
                "read": lambda p, d, m: ["claude", "-p", *opt("--model", m), "--tools", "Read,Glob,Grep",
                                         "--strict-mcp-config", "--", p]},
-    "codex": {"name": "Codex CLI (ChatGPT account)", "bin": "codex", "login": "codex login",
+    "codex": {"name": "Codex CLI (ChatGPT account)", "bin": "codex", "install": "npm install -g @openai/codex",
+              "login": "codex login",
               "role": "Writes and fixes code and tests",
               "cmd": lambda p, d, m: ["codex", "exec", *opt("-m", m or CODEX_AUTO), "--sandbox", "workspace-write",
                                       "--skip-git-repo-check", "--color", "never", p],
               "read": lambda p, d, m: ["codex", "exec", *opt("-m", m or CODEX_AUTO), "--sandbox", "read-only",
                                        "--skip-git-repo-check", "--color", "never", p]},
-    "agy": {"name": "Antigravity (Gemini subscription)", "bin": "agy", "login": "agy",
+    "agy": {"name": "Antigravity (Gemini subscription)", "bin": "agy", "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+            "login": "agy",
             "role": "UI, copywriting, reading large files",
             "cmd": lambda p, d, m: ["agy", *opt("--model", m), "--add-dir", str(d), "--mode", "accept-edits",
                                     "--print-timeout", "0", "-p", p],
             "read": lambda p, d, m: ["agy", *opt("--model", m), "--add-dir", str(d), "--mode", "plan",
                                      "--print-timeout", "0", "-p", p]},
-    "gemini": {"name": "Gemini CLI", "bin": "gemini", "login": "gemini", "role": "UI, copywriting, reading large files",
+    "gemini": {"name": "Gemini CLI", "bin": "gemini", "install": "npm install -g @google/gemini-cli",
+               "login": "gemini", "role": "UI, copywriting, reading large files",
                "cmd": lambda p, d, m: ["gemini", *opt("-m", m), "--approval-mode", "auto_edit", "-p", p],
                "read": lambda p, d, m: ["gemini", *opt("-m", m), "--approval-mode", "plan", "-p", p]},
-    "opencode": {"name": "OpenCode (Qwen, DeepSeek and others)", "bin": "opencode", "login": "opencode auth login",
+    "opencode": {"name": "OpenCode (Qwen, DeepSeek and others)", "bin": "opencode", "install": "curl -fsSL https://opencode.ai/install | bash",
+                 "login": "opencode auth login",
                  "role": "Simple and draft tasks",
                  "cmd": lambda p, d, m: ["opencode", "run", "--standalone", *opt("--model", m), p],
                  "read": lambda p, d, m: ["opencode", "run", "--standalone", "--agent", "plan", *opt("--model", m), p]},
@@ -73,12 +101,13 @@ def clean_team(data):
 
 def load_team():
     try:
-        return clean_team(json.loads(CONFIG.read_text()))
-    except (OSError, ValueError, AttributeError, TypeError):
+        return clean_team(read_json("agents.json", []))
+    except (AttributeError, TypeError, KeyError):
         return default_team()
 
 
 lock = threading.Lock()
+files_lock = threading.Lock()  # one apply or undo at a time
 stop_flag = threading.Event()
 answered = threading.Event()  # the user answered a question from the orchestrator
 answer = {}
@@ -246,12 +275,17 @@ def check_agent(ident):
                      "text": "connected and answering" if ok else (err or text or "no answer")[-300:]}
 
 
-def open_login(engine):
-    """Open a terminal with the sign-in command. Commands are hard-coded; no user input reaches them."""
-    script = Path(tempfile.gettempdir()) / f"baton-login-{engine}.command"
-    script.write_text(f"#!/bin/zsh -il\n{ENGINES[engine]['login']}\n")
+def open_terminal(kind, engine):
+    """Open a terminal to sign in or install. Commands are hard-coded; no user input reaches them."""
+    command = ENGINES[engine][kind]
+    if command.startswith("npm ") and not shutil.which("npm"):
+        return "This agent needs Node.js. Install it from https://nodejs.org and try again."
+    script = Path(tempfile.gettempdir()) / f"baton-{kind}-{engine}.command"
+    script.write_text(f"#!/bin/zsh -il\necho {shlex.quote('Running: ' + command)}\n{command}\n"
+                      "echo; echo 'You can close this window and return to Baton.'\n")
     script.chmod(0o700)
     subprocess.run(["open", str(script)])
+    return ""
 
 
 def lead():
@@ -302,7 +336,7 @@ def git(folder, *args):
 
 def prepare_folder(project):
     """A new project gets its own folder. An existing one is worked on in a separate copy."""
-    stamp = time.strftime("%m%d-%H%M%S")
+    stamp = time.strftime("%m%d-%H%M%S-") + secrets.token_hex(2)
     path = Path(project).expanduser()
     if not path.is_absolute():
         if not re.fullmatch(r"[\w\- ]+", project):
@@ -315,6 +349,7 @@ def prepare_folder(project):
         r = git(path, "worktree", "add", "-b", f"baton/{stamp}", str(copy))
         if r.returncode:
             raise RuntimeError("Could not create a copy of the project:\n" + r.stderr)
+        link(copy, path)
         return copy
     if path in (Path.home(), Path(path.anchor)) or path == PROJECTS or path in PROJECTS.parents:
         raise RuntimeError("That folder is too broad. Choose a specific project folder.")
@@ -322,7 +357,7 @@ def prepare_folder(project):
         path = copy_plain(path, stamp)
     path.mkdir(parents=True, exist_ok=True)
     if not (path / ".git").exists():
-        git(path, "init", "-q")
+        init_git(path)
         git(path, "commit", "-q", "--allow-empty", "-m", "start")
     # snapshot manual edits first: a skipped task is rolled back with reset --hard
     commit(path, "before run")
@@ -341,10 +376,151 @@ def copy_plain(source, stamp):
             raise RuntimeError("The folder is over 500 MB. Choose a smaller one or initialise git in it.")
     copy = PROJECTS / f"{source.name}-copy-{stamp}"
     shutil.copytree(source, copy, ignore=ignore, symlinks=True)
-    git(copy, "init", "-q")
+    init_git(copy)
     git(copy, "add", "-A")
     git(copy, "commit", "-q", "--allow-empty", "-m", "initial state")
+    link(copy, source)
     return copy
+
+
+def init_git(folder):
+    git(folder, "init", "-q")
+    with open(folder / ".git" / "info" / "exclude", "a") as f:
+        f.write("node_modules/\n.venv/\nvenv/\n__pycache__/\n.DS_Store\n")
+
+
+def head_of(folder):
+    return git(folder, "rev-parse", "HEAD").stdout.strip()
+
+
+def link(copy, source):
+    """Remember the original folder and the commit the copy started from."""
+    links = read_json("links.json", {})
+    links[str(copy)] = {"source": str(source), "base": head_of(copy), "applied": None}
+    write_json("links.json", links)
+
+
+def blob(folder, commit_id, path):
+    """File contents at a commit, or None if it does not exist there."""
+    r = subprocess.run(["git", "show", f"{commit_id}:{path}"], cwd=folder, capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def changed_files(folder):
+    """[{status: new|changed|deleted, path}] between the original state and the current result."""
+    entry = read_json("links.json", {}).get(str(folder))
+    if not entry:
+        return []
+    out = git(folder, "diff", "--name-status", "--no-renames", "-z", entry["base"], "HEAD").stdout.split("\0")
+    names = {"A": "new", "D": "deleted"}
+    return [{"status": names.get(k, "changed"), "path": p} for k, p in zip(out[::2], out[1::2])]
+
+
+def on_disk(root, path):
+    """Current contents, None if missing. Links and paths leading outside the project are refused."""
+    target = root / path
+    if ".git" in Path(path).parts or root not in (target.parent.resolve() / target.name).parents or target.is_symlink():
+        raise RuntimeError(f"{path}: links and special files are not supported. Copy it by hand.")
+    if not os.path.lexists(target):
+        return None
+    if not target.is_file():
+        raise RuntimeError(f"{path}: a folder is in the way of this file.")
+    return target.read_bytes()
+
+
+def put(target, content, executable=None):
+    """Write atomically, keeping permissions; None deletes."""
+    if content is None:
+        target.unlink(missing_ok=True)
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(target.name + ".baton-tmp")
+    temp.write_bytes(content)
+    if target.exists():
+        shutil.copymode(target, temp)
+    elif executable:
+        temp.chmod(0o755)
+    os.replace(temp, target)
+
+
+def apply_result(folder):
+    """Copy the result into the original folder. All or nothing; never overwrites the user's newer edits."""
+    links = read_json("links.json", {})
+    entry = links[folder]
+    root, head, plan, conflicts = Path(entry["source"]).resolve(), head_of(folder), [], []
+    if not root.is_dir():
+        raise RuntimeError("The original folder no longer exists.")
+    for item in changed_files(folder):
+        path = item["path"]
+        mode = git(folder, "ls-tree", head, "--", path).stdout[:6]
+        if mode not in ("", "100644", "100755"):
+            raise RuntimeError(f"{path}: links and special files are not supported. Copy it by hand.")
+        old, new, now = blob(folder, entry["base"], path), blob(folder, head, path), on_disk(root, path)
+        if now == new:
+            continue
+        if now != old:
+            conflicts.append(path)
+        plan.append((path, now, new, mode == "100755"))
+    if conflicts:
+        raise RuntimeError("Nothing was applied. You changed these files after the copy was made: "
+                           + ", ".join(conflicts[:5]) + (" and others" if len(conflicts) > 5 else ""))
+    backup = data_file("backups") / (time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3))
+    backup.mkdir(parents=True)
+    files = []
+    for n, (path, now, new, executable) in enumerate(plan):  # the backup is complete before anything is touched
+        for kind, content in (("old", now), ("new", new)):
+            if content is not None:
+                (backup / f"{n}.{kind}").write_bytes(content)
+        files.append(path)
+    (backup / "files.json").write_text(json.dumps(files, ensure_ascii=False))
+    done = []
+    try:
+        for path, now, new, executable in plan:
+            done.append((path, now))
+            put(root / path, new, executable)
+    except OSError as e:
+        for path, now in done:
+            put(root / path, now)
+        raise RuntimeError(f"Nothing was applied: {e}")
+    entry["applied"] = {"backup": str(backup), "base": entry["base"]}
+    entry["base"] = head
+    write_json("links.json", links)
+    return len(plan)
+
+
+def undo_result(folder):
+    """Put the original files back, unless they were edited after applying."""
+    links = read_json("links.json", {})
+    entry = links[folder]
+    if not entry["applied"]:
+        raise RuntimeError("There is nothing to undo.")
+    root, backup = Path(entry["source"]).resolve(), Path(entry["applied"]["backup"])
+    saved = lambda n, kind: (backup / f"{n}.{kind}").read_bytes() if (backup / f"{n}.{kind}").exists() else None
+    files = json.loads((backup / "files.json").read_text())
+    edited = [p for n, p in enumerate(files) if on_disk(root, p) != saved(n, "new")]
+    if edited:
+        raise RuntimeError("Nothing was undone. You edited these files after applying: " + ", ".join(edited[:5])
+                           + f". The previous versions are in {backup}")
+    for n, path in enumerate(files):
+        put(root / path, saved(n, "old"))
+    entry["base"], entry["applied"] = entry["applied"]["base"], None
+    write_json("links.json", links)
+    return len(files)
+
+
+def result_info(folder):
+    entry = read_json("links.json", {}).get(folder)
+    return {"files": changed_files(folder)[:500] if entry and Path(folder).is_dir() else [],
+            "source": entry["source"] if entry else "", "applied": bool(entry and entry["applied"])}
+
+
+def remember(goal, project):
+    """Keep the last 50 runs."""
+    runs = read_json("history.json", [])
+    runs.insert(0, {"at": time.strftime("%Y-%m-%d %H:%M"), "goal": goal, "project": project,
+                    **{k: state[k] for k in ("folder", "status", "report")},
+                    "tasks": [{k: t[k] for k in ("title", "state")} for t in state["tasks"]]})
+    write_json("history.json", runs[:50])
 
 
 def commit(folder, message):
@@ -482,6 +658,8 @@ def orchestrate(goal, project):
             state["report"] = str(e)
     finally:
         with lock:
+            if state["folder"]:
+                remember(goal, project)
             state.update(running=False, phase="", problem=None)
 
 
@@ -512,7 +690,31 @@ class Handler(BaseHTTPRequestHandler):
             engines = {k: {"name": v["name"], "installed": bool(shutil.which(v["bin"]))} for k, v in ENGINES.items()}
             with lock:
                 return self.reply(200, {**state, "team": team, "engines": engines, "models": models, "checks": checks})
+        if self.path == "/history" and self.headers.get("X-Token") == TOKEN:
+            return self.reply(200, {"items": read_json("history.json", [])})
         self.reply(404, {"error": "not found"})
+
+    def result(self, folder):
+        known = {r["folder"] for r in read_json("history.json", [])} | set(read_json("links.json", {}))
+        if folder not in known:
+            return self.reply(404, {"error": "Unknown folder."})
+        if not Path(folder).is_dir():
+            return self.reply(400, {"error": "The result folder no longer exists."})
+        if self.path == "/open":
+            subprocess.run(["open", folder])
+            return self.reply(200, {"ok": True})
+        if self.path == "/result":
+            return self.reply(200, result_info(folder))
+        if folder not in read_json("links.json", {}):
+            return self.reply(400, {"error": "This project has no original folder."})
+        with files_lock:
+            if state["running"]:
+                return self.reply(409, {"error": "Wait for the run to finish."})
+            try:
+                count = apply_result(folder) if self.path == "/apply" else undo_result(folder)
+            except (RuntimeError, OSError) as e:
+                return self.reply(400, {"error": str(e)})
+        self.reply(200, {"count": count})
 
     def do_POST(self):
         global team
@@ -539,15 +741,23 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/reload-models":
             load_models()
             return self.reply(200, {"ok": True})
-        if self.path == "/login" and data.get("engine") in ENGINES:
-            open_login(data["engine"])
-            return self.reply(200, {"ok": True})
+        if self.path in ("/login", "/install") and data.get("engine") in ENGINES:
+            error = open_terminal(self.path[1:], data["engine"])
+            return self.reply(400 if error else 200, {"error": error} if error else {"ok": True})
+        if self.path in ("/result", "/open", "/apply", "/undo"):
+            return self.result(str(data.get("folder", "")))
+        if self.path == "/quit":
+            stop_flag.set()
+            answered.set()
+            self.reply(200, {"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         if self.path in ("/team", "/check") and state["running"]:
             return self.reply(409, {"error": "The team cannot be changed during a run."})
         if self.path == "/team":
-            with lock:
+            with lock:  # an empty list means "use what is installed"
                 team = clean_team(data.get("team", []))
-                CONFIG.write_text(json.dumps(team, ensure_ascii=False, indent=2))
+                write_json("agents.json", team)
             return self.reply(200, {"ok": True})
         if self.path == "/check":
             check_agent(str(data.get("id", "")))
@@ -570,12 +780,23 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not found"})
 
 
-if __name__ == "__main__":
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    threading.Thread(target=load_models, daemon=True).start()
+def main():
     url = f"http://127.0.0.1:{PORT}/"
+    show = "--no-browser" not in sys.argv
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError:
+        try:
+            running = b"<title>Baton</title>" in urllib.request.urlopen(url, timeout=3).read(2000)
+        except OSError:
+            running = False
+        if not running:
+            sys.exit(f"Port {PORT} is busy. Set BATON_PORT to another number.")
+        print(f"Baton is already running: {url}")
+        return webbrowser.open(url) if show else None
+    threading.Thread(target=load_models, daemon=True).start()
     print(f"Baton is running: {url}\nPress Ctrl+C to stop.")
-    if "--no-browser" not in sys.argv:
+    if show:
         webbrowser.open(url)
     try:
         server.serve_forever()
@@ -584,3 +805,7 @@ if __name__ == "__main__":
     finally:
         for p in list(procs):
             kill(p)
+
+
+if __name__ == "__main__":
+    main()

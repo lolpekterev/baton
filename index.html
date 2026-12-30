@@ -71,12 +71,21 @@ pre{margin:0;padding:16px;height:300px;overflow:auto;white-space:pre-wrap;word-b
 .ask{border:0}.ask>*{margin-bottom:8px}
 .tasks .row>div{min-width:0;flex:1}summary{cursor:pointer;color:var(--accent);margin-top:6px}.result{white-space:pre-wrap;word-break:break-word;margin-top:8px}
 .path{color:var(--dim);font-size:12px;margin:8px 2px;word-break:break-all}
+.setup{padding:18px;margin-bottom:16px}.setup h3{margin:0 0 4px;font-size:17px}.setup p{margin:0 0 12px;color:var(--dim)}
+.line{display:flex;gap:10px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}.line>div{flex:1;min-width:0}.line small{display:block;color:var(--dim)}
+.ideas{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 12px}.ideas button{font-size:12px;padding:5px 11px;border-radius:99px}
+.files{padding:14px 16px}.files .f{display:flex;gap:10px;font:12px/1.8 ui-monospace,monospace;word-break:break-all}.files .f i{font-style:normal;width:62px;flex:none}
+.f .new{color:var(--ok)}.f .deleted{color:var(--bad)}.f .changed{color:var(--warn)}.files .list{max-height:260px;overflow:auto;margin:8px 0 12px}
+h2 summary,.more>summary{font-size:12px;text-transform:uppercase;letter-spacing:.07em;color:var(--dim);margin:26px 0 10px}.old{padding:4px 16px}
 </style>
 <div class="wrap">
-<header><div class="logo"></div><h1>Baton</h1><div class="pill" id="pill"><i class="dot"></i><span id="status">Ready</span></div></header>
+<header><div class="logo"></div><h1>Baton</h1><div class="pill" id="pill"><i class="dot"></i><span id="status">Ready</span></div><button id="quit" title="Turn Baton off">Quit</button></header>
+
+<div class="card setup" id="setup" hidden></div>
 
 <div class="card composer">
   <textarea id="goal" placeholder="What should the team build? For example: add an event schedule page to the website"></textarea>
+  <div class="ideas" id="ideas"></div>
   <div class="bar">
     <span class="chip" id="chip" hidden><span id="chipText"></span><button id="clear" title="Remove project">✕</button></span>
     <button id="bFolder">📁 Choose folder</button>
@@ -99,11 +108,13 @@ pre{margin:0;padding:16px;height:300px;overflow:auto;white-space:pre-wrap;word-b
 <div id="askBox" hidden><h2>Your decision is needed</h2><div class="card ask" id="ask"></div></div>
 <div id="tasksBox" hidden><h2 id="tasksTitle">Tasks</h2><div class="card tasks" id="tasks"></div></div>
 <div id="reportBox" hidden><h2>Lead report</h2><div class="card" id="report"></div></div>
-<div class="path" id="folder"></div>
+<div id="resultBox" hidden><h2>Result</h2><div class="card files" id="result"></div></div>
 
-<h2>Live terminal output</h2>
+<details class="more" id="oldBox" hidden><summary>Previous runs</summary><div class="card old" id="old"></div></details>
+<details class="more"><summary>Live terminal output</summary>
 <div class="tabs" id="tabs"></div>
 <div class="card"><pre id="log"></pre></div>
+</details>
 </div>
 <script>
 const TOKEN="__TOKEN__", $=id=>document.getElementById(id);
@@ -267,10 +278,66 @@ function draw(){
   drawAsk();
   $("reportBox").hidden=!s.report;
   if($("report").textContent!==s.report)$("report").textContent=s.report;
-  $("folder").textContent=s.folder?"Result folder: "+s.folder:"";
+  if(!s.running&&s.folder&&shown!==s.folder+s.status)showResult(s.folder,s.folder+s.status);
+  if(s.running&&shown){shown="";$("resultBox").hidden=true}
+  if(wasRunning!==s.running){wasRunning=s.running;if(!s.running)drawHistory()}
+  drawSetup();
   const p=$("log"),bottom=p.scrollTop+p.clientHeight>=p.scrollHeight-30,text=s.logs[tab]||"Agent output will appear here.";
   if(p.textContent!==text){p.textContent=text;if(bottom)p.scrollTop=p.scrollHeight}
 }
+const IDEAS={"Build a website":"Build a simple, good-looking one-page website about: ","Explain this project":"Explain in plain language what this project does, how it is organised and how to run it. Do not change any files.","Find and fix a bug":"Find and fix this problem: ","Write a README":"Write a clear README for this project: what it does, how to install it and how to use it.","Add tests":"Add tests for the most important parts of this project and make sure they pass."};
+for(const [name,text] of Object.entries(IDEAS)){const b=el("button","",name);b.onclick=()=>{const g=$("goal");g.value=text;save("goal",text);g.focus();g.setSelectionRange(text.length,text.length)};$("ideas").append(b)}
+
+let setupKey="",setupOpen=!load("ready",false);
+function drawSetup(){
+  const s=last,box=$("setup"),any=Object.values(s.engines).some(e=>e.installed);
+  box.hidden=s.running||(any&&!setupOpen);if(box.hidden)return;
+  const key=JSON.stringify([s.engines,s.checks,s.team]);if(key===setupKey)return;setupKey=key;
+  const rows=Object.entries(s.engines).map(([id,e])=>{
+    const row=el("div","line"),text=el("div"),member=s.team.find(a=>a.engine===id),check=member&&s.checks[member.id];
+    text.append(el("b","",e.name),el("small",check?"conn "+check.state:"",!e.installed?"Not installed":check?check.text:"Installed"));row.append(text);
+    const act=(label,path,body)=>{const b=el("button","",label);b.onclick=()=>{if(path!=="/check")$("hint").textContent="A terminal window opened. Finish there and come back.";post(path,body)};row.append(b);return b};
+    if(!e.installed)act("Install","/install",{engine:id});
+    else{act("Sign in","/login",{engine:id});if(member)act("Check","/check",{id:member.id}).disabled=check?.state==="wait"}
+    return row});
+  const done=el("button","main","Start using Baton");done.disabled=!any;done.style.marginTop="12px";
+  done.onclick=async()=>{setupOpen=false;save("ready",true);
+    const missing=s.team.some(a=>!s.engines[a.engine].installed);if(missing)await post("/team",{team:[]});draw()};
+  box.replaceChildren(el("h3","","Welcome to Baton"),el("p","","One AI agent is enough to start. Install any of these, sign in with your own account, and press Check. More agents can join later."),...rows,done);
+}
+
+let shown="",wasRunning=null;
+async function showResult(folder,key){
+  shown=key;const r=await api("/result",{folder}),d=await r.json();if(shown!==key)return;
+  const box=$("result"),nodes=[],bar=el("div","btns"),note=el("div","conn");$("resultBox").hidden=false;
+  const button=(label,cls,path,ok)=>{const b=el("button",cls,label);b.onclick=async()=>{
+    b.disabled=true;const q=await api(path,{folder}),x=await q.json();
+    if(!q.ok){note.className="conn bad";note.textContent=x.error;b.disabled=false;return}
+    if(ok){await showResult(folder,key);$("result").prepend(el("div","conn ok",ok(x.count)))}else b.disabled=false};bar.append(b)};
+  if(!r.ok)nodes.push(el("div","conn bad",d.error));
+  else{
+    if(d.source){
+      nodes.push(el("b","",d.files.length?`${d.files.length} file${d.files.length>1?"s":""} to apply to ${d.source}`:d.applied?"The result is in your folder.":"No files were changed."));
+      if(d.files.length){
+        nodes.push(el("div","hint","Your folder has not been touched yet. Apply copies these changes into it; Undo puts everything back."));
+        const list=el("div","list");for(const f of d.files){const row=el("div","f");row.append(el("i",f.status,f.status),el("span","",f.path));list.append(row)}nodes.push(list);
+        button("Apply to my folder","main","/apply",n=>`Applied: ${n} file${n===1?"":"s"}.`)}
+      if(d.applied)button("Undo","","/undo",n=>`Undone: ${n} file${n===1?"":"s"} restored.`);
+    }else nodes.push(el("b","","Your project is ready."));
+    button("Open result folder","","/open");
+  }
+  nodes.push(bar,note,el("div","path",folder));box.replaceChildren(...nodes);
+}
+async function drawHistory(){
+  const {items}=await(await api("/history")).json();$("oldBox").hidden=!items.length;
+  $("old").replaceChildren(...items.map(h=>{
+    const row=el("details","line"),head=el("summary","",`${h.at} · ${h.goal.slice(0,90)}`),show=el("button","","Show files");
+    row.style.display="block";show.onclick=()=>{showResult(h.folder,shown||"history");$("resultBox").scrollIntoView({behavior:"smooth"})};
+    row.append(head,el("div","hint",h.status),el("div","result",h.report),show);return row}));
+}
+$("quit").onclick=async()=>{const b=$("quit");if(b.textContent==="Quit"){b.textContent="Quit Baton?";setTimeout(()=>b.textContent="Quit",3000);return}
+  await api("/quit",{});$("status").textContent="Baton is off. You can close this tab."};
+
 let followed="";
 async function tick(){
   try{const r=await api("/state");if(!r.ok)return location.reload();last=await r.json()}
