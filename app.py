@@ -64,10 +64,10 @@ ENGINES = {
                                     "--print-timeout", "0", "-p", p],
             "read": lambda p, d, m: ["agy", *opt("--model", m), "--add-dir", str(d), "--mode", "plan",
                                      "--print-timeout", "0", "-p", p]},
-    "gemini": {"name": "Gemini CLI", "bin": "gemini", "install": "npm install -g @google/gemini-cli",
+    "gemini": {"name": "Gemini CLI (API key or work account)", "bin": "gemini", "install": "npm install -g @google/gemini-cli",
                "login": "gemini", "role": "UI, copywriting, reading large files",
-               "cmd": lambda p, d, m: ["gemini", *opt("-m", m), "--approval-mode", "auto_edit", "-p", p],
-               "read": lambda p, d, m: ["gemini", *opt("-m", m), "--approval-mode", "plan", "-p", p]},
+               "cmd": lambda p, d, m: ["gemini", "--skip-trust", *opt("-m", m), "--approval-mode", "auto_edit", "-p", p],
+               "read": lambda p, d, m: ["gemini", "--skip-trust", *opt("-m", m), "--approval-mode", "plan", "-p", p]},
     "opencode": {"name": "OpenCode (Qwen, DeepSeek and others)", "bin": "opencode", "install": "curl -fsSL https://opencode.ai/install | bash",
                  "login": "opencode auth login",
                  "role": "Simple and draft tasks",
@@ -197,7 +197,7 @@ def status(text):
 def kill(proc):
     try:
         os.killpg(proc.pid, signal.SIGKILL)  # only processes we started ourselves
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):  # macOS reports EPERM for a process that has just exited
         pass
 
 
@@ -603,7 +603,7 @@ def orchestrate(goal, project):
             f"Workers and their strengths:\n{roster}\n\nThe project folder is the current one; look at what is already there.\n"
             "Split the goal into tasks (6 at most, the fewer the better). They run one after another. "
             "Each task must make sense without this conversation. In after, list the numbers of the tasks "
-            "whose results this one needs.\n"
+            "whose results this one needs. Write in the language of the user's goal.\n"
             'Format: {"tasks":[{"agent":"worker id","title":"short","task":"detailed instructions","after":[1]}]}', folder)
         tasks = make_tasks(plan["tasks"], workers)
         if not tasks:
@@ -641,6 +641,7 @@ def orchestrate(goal, project):
         final = ask_boss(
             f"Goal: {goal}\nTasks and outcomes: {json.dumps(short, ensure_ascii=False)}\n\n"
             "Tell the user in plain language what was done, what failed and how to verify it. "
+            "Write in the language of the goal. Do not mention commits, branches or copies. "
             "If they asked you to research or explain something, give the substance of the findings.\n"
             'Format: {"report":"text"}', folder)
         with lock:
