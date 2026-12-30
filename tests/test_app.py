@@ -14,14 +14,19 @@ import app  # noqa: E402
 
 
 class TeamTest(unittest.TestCase):
-    def test_lead_is_always_claude(self):
+    def test_any_agent_can_lead(self):
         team = app.clean_team([{"id": "codex", "engine": "codex"}])
-        self.assertEqual([a["id"] for a in team], ["claude", "codex"])
+        self.assertEqual([a["id"] for a in team], ["codex"])
+
+    def test_every_engine_has_a_read_only_mode(self):
+        for name, engine in app.ENGINES.items():
+            write, read = engine["cmd"]("p", "/tmp", ""), engine["read"]("p", "/tmp", "")
+            self.assertNotEqual(write, read, name)
 
     def test_rejects_unknown_engine_and_option_like_model(self):
         team = app.clean_team([{"id": "x", "engine": "bash"}, {"id": "y", "engine": "codex", "model": "--yolo"}])
-        self.assertEqual([a["id"] for a in team], ["claude", "y"])
-        self.assertEqual(team[1]["model"], "")
+        self.assertEqual([a["id"] for a in team], ["y"])
+        self.assertEqual(team[0]["model"], "")
 
     def test_tasks_only_depend_on_earlier_ones(self):
         tasks = app.make_tasks([{"agent": "nobody", "after": [1, 5]}, {"after": [1]}], ["codex"])
@@ -69,8 +74,11 @@ if "Split the goal" in prompt:
     print('{{"tasks":[{{"agent":"codex","title":"write","task":"create out.txt"}}]}}')
 elif "Review the worker" in prompt:
     print('{{"ok":true,"comment":"fine"}}')
-else:
+elif "Tell the user" in prompt:
     print('{{"report":"all good"}}')
+else:
+    open("out.txt", "w").write("done")
+    print("created out.txt")
 """
 FAKE_CODEX = """#!{python}
 open("out.txt", "w").write("done")
@@ -80,12 +88,18 @@ print("created out.txt")
 
 class RunTest(unittest.TestCase):
     def test_plan_work_review_report(self):
+        self.run_team_on_fakes(("claude", "codex"))
+
+    def test_a_lone_agent_plans_works_and_reviews(self):
+        self.run_team_on_fakes(("claude",))
+
+    def run_team_on_fakes(self, engines):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             for name, code in (("claude", FAKE_CLAUDE), ("codex", FAKE_CODEX)):
                 (root / name).write_text(code.format(python=sys.executable))
                 (root / name).chmod(0o755)
-            team = {a["id"]: a for a in app.clean_team(app.DEFAULT_TEAM) if a["id"] in ("claude", "codex")}
+            team = {e: {"id": e, "name": e, "engine": e, "model": "", "role": ""} for e in engines}
             with mock.patch.dict(os.environ, {"PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}), \
                     mock.patch.object(app, "PROJECTS", root / "projects"), \
                     mock.patch.dict(app.run_team, team, clear=True):

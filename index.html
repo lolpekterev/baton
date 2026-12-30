@@ -111,7 +111,7 @@ const COLORS={claude:"#c4633f",codex:"#1f8a70",agy:"#3b76d6",gemini:"#2a93a8",op
 const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e};
 const load=(k,d)=>{try{return JSON.parse(localStorage.getItem("baton."+k))??d}catch{return d}};
 const save=(k,v)=>localStorage.setItem("baton."+k,JSON.stringify(v));
-let project=load("project",""), tab="claude", last=null, teamKey="", planKey="", askKey="", taskKey="";
+let project=load("project",""), tab="", last=null, teamKey="", planKey="", askKey="", taskKey="";
 const opened=new Set();
 const api=(path,body)=>fetch(path,{method:body?"POST":"GET",headers:{"X-Token":TOKEN},body:body&&JSON.stringify(body)});
 const post=async(path,body)=>{const r=await api(path,body);if(!r.ok)$("hint").textContent=(await r.json()).error;await tick()};
@@ -127,7 +127,7 @@ function modelSelect(engine,value){
 function drawTeam(){
   const s=last;
   $("team").replaceChildren(...s.team.map((a,i)=>{
-    const boss=a.id==="claude",check=s.checks[a.id],eng=s.engines[a.engine];
+    const boss=i===0,check=s.checks[a.id],eng=s.engines[a.engine];
     const c=el("div","card agent"+(s.busy[a.id]?" busy":"")+(!boss&&!a.on?" off":""));
     const head=el("div","head"),ava=el("div","ava",a.name[0].toUpperCase()),who=el("div");
     ava.style.background=COLORS[a.engine];who.append(el("b","",a.name),el("small","",boss?"Lead":eng.name));head.append(ava,who);
@@ -141,6 +141,8 @@ function drawTeam(){
     const sel=modelSelect(a.engine,a.model);sel.disabled=s.running;sel.onchange=()=>{a.model=sel.value;saveTeam()};
     c.append(head,sel);
     if(!boss){
+      const lead=el("button","","★ Make lead");lead.disabled=s.running;
+      lead.onclick=()=>{s.team.unshift(...s.team.splice(i,1));s.team[0].on=true;saveTeam()};c.append(lead);
       const role=el("input","txt");role.value=a.role;role.placeholder="Strengths (the lead reads this)";role.disabled=s.running;
       role.onchange=()=>{a.role=role.value;saveTeam()};c.append(role);
     }
@@ -212,7 +214,7 @@ $("stop").onclick=()=>post("/stop",{});
 
 const badge={"in progress":"go","review":"go","reworking":"warn","needs you":"warn","skipped":"bad","not run":"bad","done":"ok","accepted by you":"ok"};
 function workerSelect(value){
-  const sel=el("select");for(const a of last.team.slice(1))if(a.on)sel.append(new Option(a.name,a.id));
+  const sel=el("select"),workers=last.team.slice(1).filter(a=>a.on);for(const a of workers.length?workers:last.team.slice(0,1))sel.append(new Option(a.name,a.id));
   sel.value=value;return sel;
 }
 function drawPlan(){
@@ -242,6 +244,7 @@ function draw(){
   const s=last;if(!s)return;
   $("status").textContent=s.status;$("pill").classList.toggle("run",s.running&&!s.phase);
   $("go").disabled=s.running;$("stop").disabled=!s.running;
+  if(!s.team.some(a=>a.id===tab))tab=s.team[0].id;
   const key=JSON.stringify([s.team,s.models,s.checks,s.busy,s.running,s.engines]);
   const typing=$("team").contains(document.activeElement)&&document.activeElement.matches("input.txt,select");
   if(key!==teamKey&&!typing){teamKey=key;drawTeam()}

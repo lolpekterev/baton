@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Baton: Claude plans the work, your CLI coding agents carry it out."""
+"""Baton: one agent plans and reviews, your CLI coding agents carry out the work."""
 import json, os, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,37 +14,50 @@ CODEX_AUTO = os.environ.get("BATON_CODEX_MODEL", "")  # empty = use the Codex co
 
 CONFIG = HERE / "agents.json"
 
-# CLIs the agents run on. cmd(prompt, folder, model); an empty model means "Auto".
-ENGINES = {
-    "claude": {"name": "Claude Code", "bin": "claude", "login": "claude auth login",
-               "cmd": lambda p, d, m: ["claude", "-p", *opt("--model", m), "--permission-mode", "acceptEdits",
-                                       "--strict-mcp-config", "--", p]},
-    "codex": {"name": "Codex CLI (ChatGPT account)", "bin": "codex", "login": "codex login",
-              "cmd": lambda p, d, m: ["codex", "exec", *opt("-m", m or CODEX_AUTO), "--sandbox", "workspace-write",
-                                      "--skip-git-repo-check", "--color", "never", p]},
-    "agy": {"name": "Antigravity (Gemini subscription)", "bin": "agy", "login": "agy",
-            "cmd": lambda p, d, m: ["agy", *opt("--model", m), "--add-dir", str(d), "--mode", "accept-edits",
-                                    "--print-timeout", "0", "-p", p]},
-    "gemini": {"name": "Gemini CLI", "bin": "gemini", "login": "gemini",
-               "cmd": lambda p, d, m: ["gemini", *opt("-m", m), "--approval-mode", "auto_edit", "-p", p]},
-    "opencode": {"name": "OpenCode (Qwen, DeepSeek and others)", "bin": "opencode", "login": "opencode auth login",
-                 "cmd": lambda p, d, m: ["opencode", "run", "--standalone", *opt("--model", m), p]},
-}
-
-DEFAULT_TEAM = [
-    {"id": "claude", "name": "Claude", "engine": "claude", "model": "", "role": "Plans and reviews", "on": True},
-    {"id": "codex", "name": "Codex", "engine": "codex", "model": "", "role": "Writes and fixes code and tests", "on": True},
-    {"id": "gemini", "name": "Gemini", "engine": "agy", "model": "", "role": "UI, copywriting, reading large files", "on": True},
-    {"id": "opencode", "name": "OpenCode", "engine": "opencode", "model": "", "role": "Simple and draft tasks", "on": True},
-]
-
-
 def opt(flag, model):
     return [flag, model] if model else []
 
 
+# CLIs the agents run on. cmd(prompt, folder, model) may edit files, read() must not.
+# An empty model means "Auto".
+ENGINES = {
+    "claude": {"name": "Claude Code", "bin": "claude", "login": "claude auth login", "role": "Planning and review",
+               "cmd": lambda p, d, m: ["claude", "-p", *opt("--model", m), "--permission-mode", "acceptEdits",
+                                       "--strict-mcp-config", "--", p],
+               "read": lambda p, d, m: ["claude", "-p", *opt("--model", m), "--tools", "Read,Glob,Grep",
+                                        "--strict-mcp-config", "--", p]},
+    "codex": {"name": "Codex CLI (ChatGPT account)", "bin": "codex", "login": "codex login",
+              "role": "Writes and fixes code and tests",
+              "cmd": lambda p, d, m: ["codex", "exec", *opt("-m", m or CODEX_AUTO), "--sandbox", "workspace-write",
+                                      "--skip-git-repo-check", "--color", "never", p],
+              "read": lambda p, d, m: ["codex", "exec", *opt("-m", m or CODEX_AUTO), "--sandbox", "read-only",
+                                       "--skip-git-repo-check", "--color", "never", p]},
+    "agy": {"name": "Antigravity (Gemini subscription)", "bin": "agy", "login": "agy",
+            "role": "UI, copywriting, reading large files",
+            "cmd": lambda p, d, m: ["agy", *opt("--model", m), "--add-dir", str(d), "--mode", "accept-edits",
+                                    "--print-timeout", "0", "-p", p],
+            "read": lambda p, d, m: ["agy", *opt("--model", m), "--add-dir", str(d), "--mode", "plan",
+                                     "--print-timeout", "0", "-p", p]},
+    "gemini": {"name": "Gemini CLI", "bin": "gemini", "login": "gemini", "role": "UI, copywriting, reading large files",
+               "cmd": lambda p, d, m: ["gemini", *opt("-m", m), "--approval-mode", "auto_edit", "-p", p],
+               "read": lambda p, d, m: ["gemini", *opt("-m", m), "--approval-mode", "plan", "-p", p]},
+    "opencode": {"name": "OpenCode (Qwen, DeepSeek and others)", "bin": "opencode", "login": "opencode auth login",
+                 "role": "Simple and draft tasks",
+                 "cmd": lambda p, d, m: ["opencode", "run", "--standalone", *opt("--model", m), p],
+                 "read": lambda p, d, m: ["opencode", "run", "--standalone", "--agent", "plan", *opt("--model", m), p]},
+}
+NAMES = {"claude": "Claude", "codex": "Codex", "agy": "Gemini", "gemini": "Gemini CLI", "opencode": "OpenCode"}
+
+
+def default_team():
+    """One agent per installed CLI, the first one leads. With nothing installed, show them all."""
+    found = [k for k, v in ENGINES.items() if shutil.which(v["bin"])] or list(ENGINES)
+    return [{"id": k, "name": NAMES[k], "engine": k, "model": "", "role": ENGINES[k]["role"], "on": True}
+            for k in found]
+
+
 def clean_team(data):
-    """Validate everything from disk or the browser. The first agent is always the lead (Claude)."""
+    """Validate everything from disk or the browser. The first agent is the lead."""
     team, ids = [], set()
     for a in data[:12]:
         ident, engine, model = str(a.get("id", "")), a.get("engine"), str(a.get("model", "")).strip()
@@ -55,16 +68,14 @@ def clean_team(data):
         ids.add(ident)
         team.append({"id": ident, "name": str(a.get("name", "")).strip()[:30] or ident, "engine": engine,
                      "model": model, "role": str(a.get("role", ""))[:300], "on": bool(a.get("on", True))})
-    if not team or team[0]["id"] != "claude" or team[0]["engine"] != "claude":
-        team = [dict(DEFAULT_TEAM[0])] + [a for a in team if a["id"] != "claude"]
-    return team
+    return team or default_team()
 
 
 def load_team():
     try:
         return clean_team(json.loads(CONFIG.read_text()))
     except (OSError, ValueError, AttributeError, TypeError):
-        return [dict(a) for a in DEFAULT_TEAM]
+        return default_team()
 
 
 lock = threading.Lock()
@@ -200,11 +211,8 @@ def run_agent(ident, prompt, folder, boss=False):
     if stop_flag.is_set():
         raise Stopped()
     a = run_team[ident]
-    if boss:  # the lead can only read
-        cmd = ["claude", "-p", *opt("--model", a["model"]), "--tools", "Read,Glob,Grep",
-               "--strict-mcp-config", "--", prompt]
-    else:
-        cmd = ENGINES[a["engine"]]["cmd"](prompt, folder, a["model"])
+    mode = "read" if boss else "cmd"  # as the lead, an agent can only read
+    cmd = ENGINES[a["engine"]][mode](prompt, folder, a["model"])
     try:
         code, text, err = execute(cmd, folder, ident, TIMEOUT)
     except OSError as e:
@@ -246,13 +254,18 @@ def open_login(engine):
     subprocess.run(["open", str(script)])
 
 
+def lead():
+    return next(iter(run_team))
+
+
 def ask_boss(prompt, folder):
-    """Ask Claude and extract the JSON from its answer."""
-    log("claude", "\n▶ thinking…\n")
-    text = run_agent("claude", prompt + "\n\nReply with a single JSON object and nothing else.", folder, boss=True)
+    """Ask the lead and extract the JSON from its answer."""
+    boss = lead()
+    log(boss, "\n▶ thinking…\n")
+    text = run_agent(boss, prompt + "\n\nReply with a single JSON object and nothing else.", folder, boss=True)
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end < start:
-        raise RuntimeError("Claude replied in an unexpected format:\n" + text[:500])
+        raise RuntimeError("The lead replied in an unexpected format:\n" + text[:500])
     return json.loads(text[start:end + 1])
 
 
@@ -360,7 +373,7 @@ def attempt_task(n, t, tasks, goal, folder, note):
     except RuntimeError as e:
         log(t["agent"], f"\n[error] {e}\n")
         return False, str(e)[-600:]
-    status(f"Task {n} of {len(tasks)}: Claude is reviewing")
+    status(f"Task {n} of {len(tasks)}: {run_team[lead()]['name']} is reviewing")
     t["state"] = "review"
     git(folder, "add", "-A")
     diff = git(folder, "diff", "--cached", "--stat").stdout
@@ -369,7 +382,7 @@ def attempt_task(n, t, tasks, goal, folder, note):
         f"Changed files:\n{diff or '(no changes)'}\n\nRead the files and verify.\n"
         'Format: {"ok":true or false,"comment":"short"}', folder)
     ok, comment = verdict.get("ok") is True, str(verdict.get("comment", ""))
-    log("claude", f"Task {n}: {'accepted' if ok else 'sent back'}. {comment}\n")
+    log(lead(), f"Task {n}: {'accepted' if ok else 'sent back'}. {comment}\n")
     return ok, comment
 
 
@@ -396,7 +409,7 @@ def do_task(n, t, tasks, goal, folder):
             return
         if reply.get("note"):
             note += "\nHint from the user: " + reply["note"]
-        if reply.get("agent") in run_team and reply["agent"] != "claude":
+        if reply.get("agent") in run_team:
             t["agent"] = reply["agent"]
 
 
@@ -406,9 +419,9 @@ def orchestrate(goal, project):
         folder = prepare_folder(project)
         with lock:
             state["folder"] = str(folder)
-        workers = [i for i, a in run_team.items() if i != "claude"]
+        workers = list(run_team)[1:] or [lead()]  # a lone agent does both jobs
         roster = "\n".join(f"- {i} ({run_team[i]['name']}): {run_team[i]['role'] or 'no description'}" for i in workers)
-        status("Claude is planning")
+        status(f"{run_team[lead()]['name']} is planning")
         plan = ask_boss(
             f"You lead a team of AI agents. The user's goal:\n{goal}\n\n"
             f"Workers and their strengths:\n{roster}\n\nThe project folder is the current one; look at what is already there.\n"
@@ -418,7 +431,7 @@ def orchestrate(goal, project):
             'Format: {"tasks":[{"agent":"worker id","title":"short","task":"detailed instructions","after":[1]}]}', folder)
         tasks = make_tasks(plan["tasks"], workers)
         if not tasks:
-            raise RuntimeError("Claude returned no tasks.")
+            raise RuntimeError("The lead returned no tasks.")
         with lock:
             state["tasks"] = tasks
         status("The plan is ready. Check it and press Start work")
@@ -446,7 +459,7 @@ def orchestrate(goal, project):
             else:
                 commit(folder, t["title"])
 
-        status("Claude is writing the report")
+        status(f"{run_team[lead()]['name']} is writing the report")
         short = [{**{k: x[k] for k in ("title", "agent", "state", "comment")}, "result": x["result"][:6000]}
                  for x in tasks]
         final = ask_boss(
@@ -541,9 +554,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"ok": True})
         if self.path == "/start":
             goal, project = data.get("goal", "").strip(), data.get("project", "").strip()
-            active = {a["id"]: dict(a) for a in team if a["on"] or a["id"] == "claude"}
-            if not (goal and project and len(active) > 1):
-                return self.reply(400, {"error": "Set a project and a goal, and enable at least one worker."})
+            active = {a["id"]: dict(a) for n, a in enumerate(team) if a["on"] or n == 0}
+            if not (goal and project):
+                return self.reply(400, {"error": "Set a project and a goal."})
             with lock:
                 if state["running"]:
                     return self.reply(409, {"error": "A run is already in progress."})
