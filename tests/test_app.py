@@ -1,0 +1,135 @@
+import http.client
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import app  # noqa: E402
+
+
+class TeamTest(unittest.TestCase):
+    def test_lead_is_always_claude(self):
+        team = app.clean_team([{"id": "codex", "engine": "codex"}])
+        self.assertEqual([a["id"] for a in team], ["claude", "codex"])
+
+    def test_rejects_unknown_engine_and_option_like_model(self):
+        team = app.clean_team([{"id": "x", "engine": "bash"}, {"id": "y", "engine": "codex", "model": "--yolo"}])
+        self.assertEqual([a["id"] for a in team], ["claude", "y"])
+        self.assertEqual(team[1]["model"], "")
+
+    def test_tasks_only_depend_on_earlier_ones(self):
+        tasks = app.make_tasks([{"agent": "nobody", "after": [1, 5]}, {"after": [1]}], ["codex"])
+        self.assertEqual([t["after"] for t in tasks], [[], [1]])
+        self.assertEqual(tasks[0]["agent"], "codex")
+
+
+class FolderTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        patcher = mock.patch.object(app, "PROJECTS", self.root / "projects")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_plain_folder_is_copied_without_secrets(self):
+        source = self.root / "site"
+        source.mkdir()
+        (source / "index.html").write_text("hi")
+        (source / ".env").write_text("SECRET=1")
+        copy = app.prepare_folder(str(source))
+        self.assertNotEqual(copy, source)
+        self.assertTrue((copy / "index.html").exists())
+        self.assertFalse((copy / ".env").exists())
+        self.assertFalse((source / ".git").exists())
+
+    def test_manual_edits_survive_a_rollback(self):
+        folder = app.prepare_folder("demo")
+        (folder / "notes.txt").write_text("mine")
+        app.prepare_folder("demo")
+        app.git(folder, "reset", "-q", "--hard")
+        app.git(folder, "clean", "-qfd")
+        self.assertEqual((folder / "notes.txt").read_text(), "mine")
+
+    def test_refuses_home_directory(self):
+        with self.assertRaises(RuntimeError):
+            app.prepare_folder(str(Path.home()))
+
+
+FAKE_CLAUDE = """#!{python}
+import sys
+prompt = sys.argv[-1]
+if "Split the goal" in prompt:
+    print('{{"tasks":[{{"agent":"codex","title":"write","task":"create out.txt"}}]}}')
+elif "Review the worker" in prompt:
+    print('{{"ok":true,"comment":"fine"}}')
+else:
+    print('{{"report":"all good"}}')
+"""
+FAKE_CODEX = """#!{python}
+open("out.txt", "w").write("done")
+print("created out.txt")
+"""
+
+
+class RunTest(unittest.TestCase):
+    def test_plan_work_review_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name, code in (("claude", FAKE_CLAUDE), ("codex", FAKE_CODEX)):
+                (root / name).write_text(code.format(python=sys.executable))
+                (root / name).chmod(0o755)
+            team = {a["id"]: a for a in app.clean_team(app.DEFAULT_TEAM) if a["id"] in ("claude", "codex")}
+            with mock.patch.dict(os.environ, {"PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}), \
+                    mock.patch.object(app, "PROJECTS", root / "projects"), \
+                    mock.patch.dict(app.run_team, team, clear=True):
+                app.stop_flag.clear()
+                run = threading.Thread(target=app.orchestrate, args=("make a file", "demo"), daemon=True)
+                run.start()
+                for _ in range(200):
+                    if app.state["phase"] == "plan":
+                        break
+                    time.sleep(0.05)
+                app.answered.set()
+                run.join(timeout=30)
+                self.assertEqual(app.state["status"], "Done", app.state["report"])
+                self.assertEqual(app.state["report"], "all good")
+                self.assertEqual((root / "projects" / "demo" / "out.txt").read_text(), "done")
+
+
+class HttpTest(unittest.TestCase):
+    def setUp(self):
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        self.port = self.server.server_address[1]
+        patcher = mock.patch.object(app, "PORT", self.port)
+        patcher.start()
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def request(self, method, path, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, headers=headers or {})
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+        return response
+
+    def test_access_rules(self):
+        page = self.request("GET", "/")
+        self.assertEqual((page.status, page.getheader("X-Frame-Options")), (200, "DENY"))
+        self.assertEqual(self.request("GET", "/state").status, 404)
+        self.assertEqual(self.request("GET", "/state", {"X-Token": app.TOKEN}).status, 200)
+        self.assertEqual(self.request("POST", "/stop").status, 403)
+        self.assertEqual(self.request("GET", "/", {"Host": "evil.example"}).status, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()
